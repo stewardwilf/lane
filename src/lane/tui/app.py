@@ -43,16 +43,21 @@ class WorktreeTable(DataTable):
 class StatusBar(Static):
     def update_from_state(self, state: PoolState) -> None:
         busy = sum(1 for w in state.worktrees if w.status == "busy")
-        idle = sum(1 for w in state.worktrees if w.status == "idle")
+        idle = sum(1 for w in state.worktrees if w.status == "idle" and w.role == "dev")
         done = sum(1 for w in state.worktrees if w.status == "done")
-        total = len(state.worktrees)
+        held = sum(1 for w in state.worktrees if w.status == "held")
+        bench = sum(1 for w in state.worktrees if w.role == "bench")
 
         parts = [
             f"[bold #7C6FF7]●[/bold #7C6FF7] busy {busy}",
             f"[bold #00B894]●[/bold #00B894] idle {idle}",
         ]
+        if held:
+            parts.append(f"[bold #74B9FF]●[/bold #74B9FF] held {held}")
         if done:
             parts.append(f"[bold #FDCB6E]●[/bold #FDCB6E] done {done}")
+        if bench:
+            parts.append(f"[bold #E17055]●[/bold #E17055] bench {bench}")
         parts.append(f"[dim]·  {state.config.base_branch}[/dim]")
         self.update("   ".join(parts))
 
@@ -245,6 +250,50 @@ class PRSelectScreen(ModalScreen[dict | None]):
         self.dismiss(None)
 
 
+class GcScreen(ModalScreen[bool]):
+    """Shows what `lane gc` would do and asks before doing it."""
+
+    CSS = """
+    GcScreen { align: center middle; }
+    #gc-dialog {
+        width: 110; height: auto; max-height: 36;
+        padding: 1 2; background: $surface;
+        border: thick $primary-background;
+    }
+    #gc-label { margin-bottom: 1; }
+    #gc-list { height: auto; max-height: 26; }
+    #gc-hint { height: 1; color: $text-muted; margin-top: 1; }
+    """
+
+    BINDINGS = [
+        Binding("enter", "confirm", show=False, priority=True),
+        Binding("escape", "cancel", show=False),
+    ]
+
+    def __init__(self, rows: list[tuple[str, str, str, str]], to_clean: int, **kwargs):
+        super().__init__(**kwargs)
+        self._rows = rows
+        self._to_clean = to_clean
+
+    def compose(self) -> ComposeResult:
+        with Vertical(id="gc-dialog"):
+            yield Label(f"[bold]Clean up worktrees[/bold]  [dim]{self._to_clean} to clean up · "
+                        f"{len(self._rows) - self._to_clean} kept[/dim]", id="gc-label")
+            listing = OptionList(id="gc-list")
+            for name, branch, pr, plan in self._rows:
+                colour = "#FF6B6B" if not plan.startswith("keep") else "#636E72"
+                listing.add_option(Option(f"[{colour}]{plan:<24}[/{colour}] {name}  [dim]{branch} · {pr}[/dim]"))
+            yield listing
+            hint = "Enter to clean up · Escape to cancel" if self._to_clean else "Nothing to clean up · Escape to close"
+            yield Static(f"[dim]{hint}[/dim]", id="gc-hint")
+
+    def action_confirm(self) -> None:
+        self.dismiss(self._to_clean > 0)
+
+    def action_cancel(self) -> None:
+        self.dismiss(False)
+
+
 class LaneDashboard(App):
     TITLE = "lane"
 
@@ -301,11 +350,14 @@ class LaneDashboard(App):
         Binding("s", "stop", "Stop", show=True),
         Binding("r", "release", "Release", show=True),
         Binding("n", "new_task", "New task", show=True),
+        Binding("o", "open_target", "Open", show=True),
+        Binding("b", "bench", "Bench", show=True),
         Binding("p", "scan_prs", "PRs", show=True),
         Binding("i", "focus_reply", "Reply", show=True),
         Binding("t", "open_terminal", "Term", show=True),
         Binding("w", "add_worktree", "Add wt", show=True),
         Binding("d", "remove_worktree", "Del", show=True),
+        Binding("g", "gc", "Clean up", show=True),
         Binding("q", "quit", "Quit", show=True),
     ]
 
@@ -385,7 +437,7 @@ class LaneDashboard(App):
         if wt.status == "busy" and wt.tmux_session:
             _send_to_tmux(wt.tmux_session, message)
             self.notify(f"Sent to {wt.id}", timeout=2)
-        elif wt.status == "done":
+        elif wt.status in ("done", "held"):
             self._do_continue(wt.id, message)
         elif wt.status == "idle":
             self._do_dispatch(message)
@@ -502,7 +554,10 @@ class LaneDashboard(App):
         elif wt.status == "done":
             header.update(f" [bold]{wt.id}[/bold] · {wt.task or ''} [dim]· i continue · r release[/dim]")
         elif wt.status == "idle":
-            header.update(f" [bold]{wt.id}[/bold] [dim]· idle · i or n to dispatch[/dim]")
+            hint = "b to bench a PR" if wt.role == "bench" else "o to open a ticket/PR · n for a new task"
+            header.update(f" [bold]{wt.id}[/bold] [dim]· idle · {hint}[/dim]")
+        elif wt.status == "held" and not wt.tmux_session:
+            header.update(f" [bold]{wt.id}[/bold] · {wt.branch} [dim]· c start Claude · t shell · r release[/dim]")
         else:
             header.update(f" [bold]{wt.id}[/bold] · {wt.task or ''} [dim]· {wt.status}[/dim]")
 
@@ -515,7 +570,7 @@ class LaneDashboard(App):
             self._set_prompt_options([])
             return
 
-        if wt.status == "busy" and wt.tmux_session:
+        if wt.tmux_session and (wt.status == "busy" or _session_alive(wt.tmux_session)):
             header = self.query_one("#pane-header", Static)
             windows = _list_tmux_windows(wt.tmux_session)
             win_idx = self._viewed_window.get(wt.id, 0)
@@ -532,15 +587,17 @@ class LaneDashboard(App):
                         tabs.append(f"[dim] {name} [/dim]")
                 tab_bar = "  ".join(tabs) + "  [dim]< > switch · t add[/dim]"
                 header.update(f" [bold]{wt.id}[/bold]  {tab_bar}")
-            else:
+            elif wt.status == "busy":
                 header.update(f" [bold]{wt.id}[/bold] · {wt.task or ''} [dim]· a attach · i reply · t shell[/dim]")
+            else:
+                header.update(f" [bold]{wt.id}[/bold] · {wt.task or ''} [dim]· a attach · t another shell · r release[/dim]")
 
             # Capture the specific window
             target = f"{wt.tmux_session}:{windows[win_idx][0]}" if windows else wt.tmux_session
             content = _capture_tmux_pane(target)
             if content is not None:
                 # Only parse options/trim chrome on the Claude window (first one)
-                if win_idx == 0:
+                if win_idx == 0 and wt.status == "busy":
                     needs_input = _needs_user_input(content)
                     self._update_input_alert(wt.id, needs_input)
                     options = _parse_options(content)
@@ -556,8 +613,26 @@ class LaneDashboard(App):
             self._set_prompt_options([])
             return
 
+        if wt.status == "idle" and wt.role == "bench":
+            view.update("[dim]Bench slot. Press [bold]b[/bold] to check out a PR here for screenshots or tests.[/dim]")
+            self._set_prompt_options([])
+            return
+
         if wt.status == "idle":
-            view.update(f"[dim]Idle. Press [bold]i[/bold] or [bold]n[/bold] to dispatch a task.[/dim]")
+            view.update("[dim]Idle. Press [bold]o[/bold] to open a ticket, PR or branch, or [bold]n[/bold] for a new task.[/dim]")
+            self._set_prompt_options([])
+            return
+
+        if wt.status == "held":
+            view.update(f"[dim]On [bold]{wt.branch}[/bold], no Claude running.\n\n"
+                        f"[bold]c[/bold] or [bold]i[/bold] start Claude · [bold]t[/bold] open a shell · "
+                        f"[bold]b[/bold] bench this branch · [bold]r[/bold] release[/dim]\n\n{self.root / wt.path}")
+            self._set_prompt_options([])
+            return
+
+        if wt.status == "bench":
+            view.update(f"[dim]{wt.task}\n\n[bold]t[/bold] open a shell with this slot's ports · "
+                        f"[bold]b[/bold] refresh · [bold]r[/bold] release[/dim]\n\n{self.root / wt.path}")
             self._set_prompt_options([])
             return
 
@@ -760,11 +835,8 @@ class LaneDashboard(App):
         if not self._selected_wt_id or not self._state:
             return
         wt = next((w for w in self._state.worktrees if w.id == self._selected_wt_id), None)
-        if not wt or not wt.tmux_session:
-            self.notify("No running session — press c to continue or i to reply", severity="warning")
-            return
-        if wt.status != "busy":
-            self.notify(f"{wt.id} is not running", severity="warning")
+        if not wt or not wt.tmux_session or not _session_alive(wt.tmux_session):
+            self.notify("No session — press c to start Claude or t for a shell", severity="warning")
             return
         with self.suspend():
             os.system(f"tmux bind-key -T root C-d detach 2>/dev/null; tmux attach-session -t {wt.tmux_session}")
@@ -830,22 +902,125 @@ class LaneDashboard(App):
         self.notify(f"Window: {windows[new][1]}", timeout=1)
 
     def action_open_terminal(self) -> None:
-        """Add a shell window to the worktree's tmux session."""
+        """Open a shell in the selected slot: a new window in its tmux session, or a new session."""
         if not self._selected_wt_id or not self._state:
             return
         wt = next((w for w in self._state.worktrees if w.id == self._selected_wt_id), None)
-        if not wt or not wt.tmux_session:
-            self.notify("No active session — start a task first", severity="warning")
+        if not wt or wt.status in ("creating", "missing"):
             return
-        wt_abs = str(self.root / wt.path)
-        subprocess.Popen(
-            ["tmux", "new-window", "-t", wt.tmux_session, "-c", wt_abs],
-            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+        from lane.actions import start_shell
+        start_shell(self.root, wt.id)
+        self.notify(f"Shell open in {wt.id} — a to attach, < > to switch windows", timeout=3)
+
+    # ── open / bench / clean up ─────────────────────────────────
+
+    def action_open_target(self) -> None:
+        self.push_screen(
+            TaskInputScreen("Open ticket, PR or branch",
+                            "First line: BDLS-1234, #12235 or a branch. Optional prompt on the next lines."),
+            self._on_open_submitted,
         )
-        self.notify(f"Shell added to {wt.id} — press a to access")
+
+    def _on_open_submitted(self, text: str | None) -> None:
+        if not text:
+            return
+        target, _, prompt = text.partition("\n")
+        self.notify(f"Opening {target.strip()}...", timeout=3)
+
+        def _run():
+            from lane.actions import ActionError, open_target
+            try:
+                r = open_target(self.root, target.strip(), start_claude=True, prompt=prompt.strip() or None,
+                                log=lambda m: self.call_from_thread(self.notify, m, timeout=3))
+            except ActionError as e:
+                self.call_from_thread(self.notify, str(e), severity="error", timeout=8)
+                return
+            except Exception as e:
+                self.call_from_thread(self.notify, f"Error: {e}", severity="error", timeout=8)
+                return
+            if r.reused and r.wt_id:
+                self.call_from_thread(self.notify, f"{r.branch} is already open in {r.wt_id}", timeout=5)
+            elif r.reused:
+                busy = " — a Claude session is working there" if r.busy_pid else ""
+                self.call_from_thread(self.notify, f"{r.branch} is already open outside lane at {r.path}{busy}",
+                                      severity="warning", timeout=10)
+                return
+            else:
+                self.call_from_thread(self.notify, f"{r.branch} → {r.wt_id}, Claude starting", timeout=3)
+            for note in r.notes:
+                self.call_from_thread(self.notify, note, timeout=6)
+            self.call_from_thread(self._rebuild_table)
+            self.call_from_thread(self._select_worktree, r.wt_id)
+        Thread(target=_run, daemon=True).start()
+
+    def action_bench(self) -> None:
+        """Bench the selected slot's branch, refresh a selected bench slot, or ask for a PR."""
+        wt = None
+        if self._selected_wt_id and self._state:
+            wt = next((w for w in self._state.worktrees if w.id == self._selected_wt_id), None)
+        holding = self._state.config.holding_branch + "/" if self._state else "lane/idle/"
+        if wt and wt.branch and not wt.branch.startswith(holding):
+            slot = wt.id if wt.role == "bench" else None
+            self._do_bench(wt.branch, slot)
+            return
+        self.push_screen(TaskInputScreen("Bench a PR or branch", "#12235, BDLS-1234 or a branch (must be pushed)"),
+                         lambda t: t and self._do_bench(t.strip(), wt.id if wt and wt.role == "bench" else None))
+
+    def _do_bench(self, target: str, slot_id: str | None) -> None:
+        self.notify(f"Benching {target} (fetch + setup, can take a minute)...", timeout=4)
+
+        def _run():
+            from lane.actions import ActionError, bench_target, start_shell
+            try:
+                r = bench_target(self.root, target, slot_id=slot_id,
+                                 log=lambda m: self.call_from_thread(self.notify, m, timeout=3))
+                start_shell(self.root, r.wt_id)
+            except ActionError as e:
+                self.call_from_thread(self.notify, str(e), severity="error", timeout=8)
+                return
+            except Exception as e:
+                self.call_from_thread(self.notify, f"Error: {e}", severity="error", timeout=8)
+                return
+            self.call_from_thread(self.notify, f"{r.wt_id} ready on {r.branch} @ {r.sha} — a to attach", timeout=6)
+            self.call_from_thread(self._rebuild_table)
+            self.call_from_thread(self._select_worktree, r.wt_id)
+        Thread(target=_run, daemon=True).start()
+
+    def action_gc(self) -> None:
+        self.notify("Checking every worktree's PR (can take a minute)...", timeout=5)
+
+        def _survey():
+            try:
+                from lane import gc as gcm
+                from lane.pool import reconcile
+                reconcile(self.root)
+                entries = gcm.survey(self.root)
+                rows, plan = gcm.plan(self.root, entries, read_state(self.root))
+                self.call_from_thread(self._show_gc, rows, plan)
+            except Exception as e:
+                self.call_from_thread(self.notify, f"Clean up failed: {e}", severity="error", timeout=8)
+        Thread(target=_survey, daemon=True).start()
+
+    def _show_gc(self, rows, plan) -> None:
+        self.push_screen(GcScreen(rows, len(plan)), lambda ok: ok and self._run_gc(plan))
+
+    def _run_gc(self, plan) -> None:
+        self.notify(f"Cleaning up {len(plan)} worktrees...", timeout=4)
+
+        def _run():
+            from lane import gc as gcm
+            before = gcm.free_bytes(self.root)
+            for e in plan:
+                result = gcm.remove(self.root, e, include_dirty=False)
+                if not result.startswith(("removed", "released")):
+                    self.call_from_thread(self.notify, f"{Path(e.path).name}: {result}", severity="warning", timeout=6)
+            freed = (gcm.free_bytes(self.root) - before) / 1e9
+            self.call_from_thread(self.notify, f"Cleaned up {len(plan)} worktrees, freed about {freed:.1f} GB", timeout=8)
+            self.call_from_thread(self._rebuild_table)
+        Thread(target=_run, daemon=True).start()
 
     def action_add_worktree(self) -> None:
-        self.notify("Adding worktree...", timeout=2)
+        self.notify("Adding a slot (cloning + setup, takes a minute or two)...", timeout=5)
         def _add():
             try:
                 from lane.cli import add_worktree_headless
@@ -890,6 +1065,10 @@ class LaneDashboard(App):
 
 
 # ── Helpers ─────────────────────────────────────────────────────
+
+def _session_alive(session: str) -> bool:
+    from lane.runner import is_tmux_session_alive
+    return is_tmux_session_alive(session)
 
 def _list_tmux_windows(session_name: str) -> list[tuple[int, str]]:
     """List tmux windows in a session. Returns [(index, name), ...]."""
@@ -1180,6 +1359,7 @@ def _status_styled(status: str, tick: int = 0) -> str:
         "done": "[#FDCB6E]● DONE[/#FDCB6E]",
         "claiming": "[dim]○ CLAIM[/dim]",
         "held": "[#74B9FF]● HELD[/#74B9FF]",
+        "creating": "[dim]○ NEW[/dim]",
         "bench": "[#E17055]● BENCH[/#E17055]",
         "missing": "[#FF6B6B]● MISSING[/#FF6B6B]",
         "error": "[#FF6B6B]● ERROR[/#FF6B6B]",

@@ -115,25 +115,49 @@ def find_by_path(state: PoolState, root: Path, path: str | Path) -> Worktree | N
 # ── create ──────────────────────────────────────────────────────
 
 def add_slot(root: Path, role: str = "dev") -> str:
-    """Create a new slot and register it as idle. Returns its id."""
-    state = read_state(root)
-    cfg = state.config
-    prefix = "bench" if role == "bench" else "wt"
-    nums = [int(m.group(1)) for w in state.worktrees if (m := re.fullmatch(rf"{prefix}-(\d+)", w.id))]
-    wt_id = f"{prefix}-{max(nums, default=0) + 1:02d}"
-    wt_rel = os.path.join(cfg.pool_dir, wt_id)
+    """Create a new slot and register it as idle. Returns its id.
 
-    git_ops.fetch_quiet(cfg.remote, [cfg.base_branch], cwd=root)
-    create_slot_checkout(root, root / wt_rel, holding_branch(cfg, wt_id), f"{cfg.remote}/{cfg.base_branch}", cfg)
-
-    with with_state_lock(root) as locked:
-        locked.worktrees.append(Worktree(
-            id=wt_id, path=wt_rel, status="idle", role=role,
-            branch=holding_branch(cfg, wt_id), last_released_at=now_iso(),
+    The id is reserved in state (status "creating") before anything touches git, so
+    two adds running at once never pick the same name, and a failed add is undone.
+    """
+    with with_state_lock(root) as state:
+        cfg = state.config
+        prefix = "bench" if role == "bench" else "wt"
+        taken = {w.id for w in state.worktrees}
+        taken |= {p.name for p in (root / cfg.pool_dir).glob(f"{prefix}-*")}
+        n = 1
+        while f"{prefix}-{n:02d}" in taken:
+            n += 1
+        wt_id = f"{prefix}-{n:02d}"
+        wt_rel = os.path.join(cfg.pool_dir, wt_id)
+        state.worktrees.append(Worktree(
+            id=wt_id, path=wt_rel, status="creating", role=role,
+            branch=holding_branch(cfg, wt_id), claimed_at=now_iso(),
         ))
+
+    try:
+        git_ops.fetch_quiet(cfg.remote, [cfg.base_branch], cwd=root)
+        create_slot_checkout(root, root / wt_rel, holding_branch(cfg, wt_id), f"{cfg.remote}/{cfg.base_branch}", cfg)
+    except Exception as e:
+        discard_slot_checkout(root, root / wt_rel, holding_branch(cfg, wt_id))
+        with with_state_lock(root) as locked:
+            locked.worktrees = [w for w in locked.worktrees if w.id != wt_id]
+        detail = getattr(e, "stderr", None) or str(e)
+        raise RuntimeError(f"Couldn't create {wt_id}: {detail.strip()}") from e
+
+    update_slot(root, wt_id, status="idle", claimed_at=None, last_released_at=now_iso())
     sync_claude_settings(root, root / wt_rel)
     run_setup(root, root / wt_rel, cfg)
     return wt_id
+
+
+def discard_slot_checkout(root: Path, path: Path, branch: str) -> None:
+    """Remove a slot's checkout and holding branch, whatever state it was left in."""
+    git_ops.run_git(["worktree", "remove", "--force", str(path)], cwd=root, check=False)
+    if path.exists():
+        shutil.rmtree(path, ignore_errors=True)
+    git_ops.run_git(["worktree", "prune"], cwd=root, check=False)
+    git_ops.run_git(["branch", "-D", branch], cwd=root, check=False)
 
 
 def create_slot_checkout(root: Path, dest: Path, branch: str, start: str, cfg: LaneConfig) -> None:
@@ -224,6 +248,10 @@ def release_slot(root: Path, wt_id: str) -> str | None:
     cfg = state.config
     wt_abs = root / wt.path
 
+    # A shell session (bench or a held slot) goes with the slot; a running agent is stopped first by the caller.
+    if wt.tmux_session and wt.status != "busy":
+        subprocess.run(["tmux", "kill-session", "-t", wt.tmux_session], capture_output=True, check=False)
+
     err = None
     try:
         if wt.role == "dev" and git_ops.has_uncommitted_changes(cwd=wt_abs):
@@ -265,9 +293,31 @@ def reconcile(root: Path) -> list[str]:
     - a slot's recorded branch follows whatever its checkout is really on
     """
     notes: list[str] = []
-    live = {os.path.realpath(w["path"]): w for w in git_ops.list_worktrees(root) if not w["prunable"]}
     state = read_state(root)
-    missing = [w.id for w in state.worktrees if os.path.realpath(root / w.path) not in live]
+    now = datetime.now(timezone.utc)
+
+    # An add that died part way (lane killed, laptop slept) leaves a "creating" entry
+    # or, from older versions, a directory in the pool that state doesn't know about.
+    stale = [w for w in state.worktrees if w.status == "creating" and w.claimed_at
+             and (now - datetime.fromisoformat(w.claimed_at)).total_seconds() > STALE_CLAIM_SECONDS]
+    known = {w.id for w in state.worktrees}
+    pool_root = root / state.config.pool_dir
+    orphans = [p for p in pool_root.iterdir() if p.is_dir() and p.name not in known] if pool_root.exists() else []
+    for w in stale:
+        discard_slot_checkout(root, root / w.path, holding_branch(state.config, w.id))
+        notes.append(f"{w.id}: removed a slot whose creation never finished")
+    for p in orphans:
+        discard_slot_checkout(root, p, holding_branch(state.config, p.name))
+        notes.append(f"{p.name}: removed a half-built slot lane wasn't tracking")
+    if stale:
+        with with_state_lock(root) as locked:
+            gone = {w.id for w in stale}
+            locked.worktrees = [w for w in locked.worktrees if w.id not in gone]
+        state = read_state(root)
+
+    live = {os.path.realpath(w["path"]): w for w in git_ops.list_worktrees(root) if not w["prunable"]}
+    missing = [w.id for w in state.worktrees
+               if w.status != "creating" and os.path.realpath(root / w.path) not in live]
     if missing:
         git_ops.run_git(["worktree", "prune"], cwd=root, check=False)
         git_ops.fetch_quiet(state.config.remote, [state.config.base_branch], cwd=root)
@@ -284,7 +334,6 @@ def reconcile(root: Path) -> list[str]:
             update_slot(root, wt_id, status="missing")
         live = {os.path.realpath(w["path"]): w for w in git_ops.list_worktrees(root)}
 
-    now = datetime.now(timezone.utc)
     with with_state_lock(root) as locked:
         for wt in locked.worktrees:
             info = live.get(os.path.realpath(root / wt.path))

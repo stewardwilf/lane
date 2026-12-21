@@ -15,7 +15,7 @@ from datetime import datetime
 from pathlib import Path
 
 from lane import git_ops, lease
-from lane.state import read_state
+from lane.state import PoolState, read_state
 from lane.pool import find_by_path, release_slot
 
 PR_RANK = {"OPEN": 3, "MERGED": 2, "CLOSED": 1}
@@ -157,3 +157,44 @@ def archive_stashes(root: Path) -> int:
 
 def free_bytes(root: Path) -> int:
     return shutil.disk_usage(root).free
+
+
+def plan(root: Path, entries: list[Entry], state: PoolState | None, include_dirty: bool = False
+         ) -> tuple[list[tuple[str, str, str, str]], list[Entry]]:
+    """Decide what to clean up. Returns display rows (name, branch, pr, plan) and the
+    entries to remove, deepest first.
+
+    Only finished PRs go. Never a worktree a live session is using, a running lane
+    agent or a bench slot; unsaved work only with include_dirty (it's backed up first).
+    """
+    by_id = {w.id: w for w in state.worktrees} if state else {}
+    rows, todo, keep = [], [], set()
+    for e in entries:
+        slot = by_id.get(e.slot_id) if e.slot_id else None
+        if e.in_use:
+            why = "keep: session using it"
+        elif slot and slot.status in ("busy", "claiming", "creating"):
+            why = "keep: agent running"
+        elif slot and slot.role == "bench":
+            why = "keep: bench slot"
+        elif slot and not e.finished:
+            why = "keep: lane slot"
+        elif not e.finished:
+            why = "keep: PR open" if e.pr_state == "OPEN" else "keep: no PR"
+        elif e.safe:
+            why = "release" if e.slot_id else "remove"
+        elif include_dirty:
+            why = "release" if e.slot_id else "back up + remove"
+        else:
+            why = "keep: unsaved work"
+        if why.startswith("keep"):
+            keep.add(os.path.realpath(e.path))
+        else:
+            todo.append(e)
+        pr = f"{e.pr_state.lower()} #{e.pr_number}" if e.pr_state else "no PR"
+        name = os.path.relpath(e.path, root.parent) + (" (nested)" if e.nested else "")
+        rows.append((name, e.branch or "(detached)", pr, why))
+    # Removing a worktree deletes everything under it, including a nested one we're keeping.
+    todo = [e for e in todo if not any(k.startswith(os.path.realpath(e.path) + os.sep) for k in keep)]
+    todo.sort(key=lambda e: len(e.path), reverse=True)
+    return rows, todo

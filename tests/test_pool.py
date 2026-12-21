@@ -172,3 +172,35 @@ def test_archive_stashes_keeps_them_recoverable(repo):
     assert refs
     git(repo, "stash", "apply", "-q", refs.splitlines()[0])
     assert (repo / "README").read_text() == "changed\n"
+
+
+def test_failed_add_is_undone_and_name_reused(repo, monkeypatch):
+    def boom(*a, **k):
+        raise subprocess.CalledProcessError(128, "git", stderr="fatal: disk full")
+    monkeypatch.setattr(pool, "create_slot_checkout", boom)
+    with pytest.raises(RuntimeError, match="disk full"):
+        pool.add_slot(repo)
+    assert read_state(repo).worktrees == []
+    monkeypatch.undo()
+    assert pool.add_slot(repo) == "wt-01"
+
+
+def test_add_skips_names_already_on_disk(repo):
+    (repo / ".lane" / "worktrees" / "wt-01").mkdir(parents=True)
+    assert pool.add_slot(repo) == "wt-02"
+
+
+def test_reconcile_removes_orphaned_half_built_slot(repo):
+    orphan = repo / ".lane" / "worktrees" / "wt-07"
+    git(repo, "worktree", "add", "-q", "--no-checkout", "-B", "lane/idle/wt-07", str(orphan), "origin/main")
+    notes = pool.reconcile(repo)
+    assert any("wt-07" in n for n in notes)
+    assert not orphan.exists()
+    assert git(repo, "branch", "--list", "lane/idle/wt-07") == ""
+
+
+def test_reconcile_drops_stale_creating_entry(repo):
+    pool.add_slot(repo)
+    pool.update_slot(repo, "wt-01", status="creating", claimed_at="2000-01-01T00:00:00+00:00")
+    pool.reconcile(repo)
+    assert read_state(repo).worktrees == []

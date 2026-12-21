@@ -158,8 +158,13 @@ Other knobs: `LANE_TICKET_PROMPT` (default `/auto-ticket {ticket}`), `LANE_CLAUD
 | `Up` / `Down` | Select worktree |
 | `1`-`9` / `y` | Quick-respond to Claude's numbered prompts |
 | `n` | Dispatch a new task (multi-line input) |
+| `o` | Open a ticket, PR or branch: reuses the worktree that has it, otherwise takes a slot and starts Claude. An optional prompt goes on the lines after the target |
+| `b` | Bench: on a dev slot, checks its pushed branch out in a bench slot. On a bench slot, refreshes it. Otherwise asks for a PR. Opens a shell with the slot's ports loaded |
+| `t` | Open a shell in the selected slot (new tmux window, or a new session) |
+| `g` | Clean up: lists every worktree with its PR state, Enter removes the ones whose PR merged or closed |
+| `w` / `d` | Add a slot / remove the selected slot |
 | `i` | Open reply box (multi-line, Ctrl+Enter to send) |
-| `a` | Attach to Claude session (Ctrl+D to return) |
+| `a` | Attach to the slot's tmux session, Claude or shell (Ctrl+D to return) |
 | `c` | Continue a done worktree with a follow-up prompt |
 | `s` | Stop the selected agent |
 | `r` | Release the selected worktree |

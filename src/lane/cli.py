@@ -382,74 +382,32 @@ def open_cmd(
 ):
     """Open a worktree for a ticket, PR or branch — reusing the one that already has it.
 
-    This is the front door for all work: a branch is only ever checked out once, so
-    two agents can't end up on it. With no idle slot, lane adds one up to max_slots.
+    A branch is only ever checked out once, so two agents can't end up on it.
+    With no idle slot, lane adds one up to max_slots.
     """
-    from lane.resolve import resolve, ResolveError
+    from lane.actions import ActionError, open_target
 
     root = find_root()
     out = Console(stderr=True) if print_path else console
-    for note in pool.reconcile(root):
-        out.print(f"[yellow]{note}[/yellow]")
-    cfg = read_state(root).config
-
     try:
-        t = resolve(root, cfg, target)
-    except ResolveError as e:
+        r = open_target(root, target, start_claude=claude, prompt=prompt, setup=not no_setup,
+                        log=lambda m: out.print(f"  [dim]>[/dim] {m}"))
+    except ActionError as e:
         out.print(f"[red]{e}[/red]")
-        raise typer.Exit(1)
+        raise typer.Exit(75 if "cap" in str(e) else 1)
 
-    existing = git_ops.worktree_for_branch(t.branch, cwd=root)
-    if existing:
-        from lane.lease import read_lease, holder_alive
-        lease = read_lease(existing)
-        busy = f" — a Claude session (pid {lease.pid}) is working in it" if lease and holder_alive(lease) else ""
-        out.print(f"[cyan]{t.branch}[/cyan] is already open at [bold]{existing}[/bold]{busy}")
-        if print_path:
-            print(existing)
-        return
-
-    try:
-        slot = pool.claim_slot(root, task=t.label)
-    except pool.PoolFull as e:
-        out.print(f"[red]{e}[/red]")
-        raise typer.Exit(75)
-
-    wt_abs = root / slot.path
-    out.print(f"  [dim]>[/dim] {slot.id}: switching to [cyan]{t.branch}[/cyan]")
-    try:
-        git_ops.fetch_quiet(cfg.remote, [cfg.base_branch], cwd=wt_abs)
-        if t.exists:
-            git_ops.fetch_quiet(cfg.remote, [t.branch], cwd=wt_abs)
-        note = git_ops.switch_to_branch(t.branch, cfg.remote, f"{cfg.remote}/{cfg.base_branch}", wt_abs)
-    except subprocess.CalledProcessError as e:
-        pool.unclaim(root, slot.id)
-        out.print(f"[red]Git setup failed:[/red] {(e.stderr or '').strip()}")
-        raise typer.Exit(1)
-    if note:
+    for note in r.notes:
         out.print(f"  [dim]{note}[/dim]")
-
-    pool.sync_claude_settings(root, wt_abs)
-    pool.update_slot(root, slot.id, status="held", branch=t.branch, task=t.label, started_at=now_iso())
-
-    if not no_setup and cfg.setup_script:
-        out.print("  [dim]>[/dim] running setup")
-        if not pool.run_setup(root, wt_abs, cfg):
-            out.print("  [yellow]setup failed — the slot is open but may need `yarn install` or similar[/yellow]")
-
-    if claude or prompt:
-        log_file = os.path.join(str(root), cfg.logs_dir, f"{slot.id}.log")
-        Path(log_file).parent.mkdir(parents=True, exist_ok=True)
-        tmux_session = f"lane-{root.name}-{slot.id}"
-        pool.update_slot(root, slot.id, status="busy", tmux_session=tmux_session, log_path=log_file)
-        pid = _spawn(cfg, tmux_session, slot.id, str(wt_abs), log_file, list(cfg.agent_cmd), prompt or "", root)
-        pool.update_slot(root, slot.id, pid=pid)
-        out.print(f"  [green]✓[/green] Claude running — [bold]lane attach {slot.id}[/bold]")
+    if r.reused:
+        busy = f" — a Claude session (pid {r.busy_pid}) is working in it" if r.busy_pid else ""
+        out.print(f"[cyan]{r.branch}[/cyan] is already open at [bold]{r.path}[/bold]{busy}")
+    elif claude or prompt:
+        out.print(f"  [green]✓[/green] Claude running — [bold]lane attach {r.wt_id}[/bold]")
 
     if print_path:
-        print(wt_abs)
-    else:
-        console.print(f"\n  [green]✓[/green] {slot.id} ready\n  cd {wt_abs}\n  [dim]lane release {slot.id} when the PR is done[/dim]")
+        print(r.path)
+    elif not r.reused:
+        console.print(f"\n  [green]✓[/green] {r.wt_id} ready\n  cd {r.path}\n  [dim]lane release {r.wt_id} when the PR is done[/dim]")
 
 
 # ── bench ───────────────────────────────────────────────────────
@@ -467,76 +425,34 @@ def bench(
     the branch from the worktree you're coding in, and nothing commits from it.
     Each slot gets its own env file (ports, DB name) from `bench_env`, so two can run at once.
     """
-    from lane.resolve import resolve, ResolveError
+    from lane.actions import ActionError, bench_target
 
     root = find_root()
     out = Console(stderr=True) if print_path else console
     state = read_state(root)
-    cfg = state.config
-    benches = [w for w in state.worktrees if w.role == "bench"]
 
     if target is None:
+        benches = [w for w in state.worktrees if w.role == "bench"]
         if not benches:
             console.print("No bench slots. Add one with [bold]lane bench add[/bold].")
-            return
         for w in benches:
             console.print(f"  {w.id}  {_status_styled(w.status)}  {w.task or '—'}  [dim]{root / w.path}[/dim]")
         return
     if target == "add":
-        wt_id = pool.add_slot(root, role="bench")
-        console.print(f"[green]Added {wt_id}.[/green]")
+        console.print(f"[green]Added {pool.add_slot(root, role='bench')}.[/green]")
         return
 
     try:
-        t = resolve(root, cfg, target)
-    except ResolveError as e:
+        r = bench_target(root, target, slot_id=slot_id, setup=not no_setup,
+                         log=lambda m: out.print(f"  [dim]>[/dim] {m}"))
+    except ActionError as e:
         out.print(f"[red]{e}[/red]")
         raise typer.Exit(1)
-    if not t.exists:
-        out.print(f"[red]{target} has no branch on {cfg.remote} yet — push it first.[/red]")
-        raise typer.Exit(1)
-
-    if slot_id:
-        slot = _find_worktree(state, slot_id)
-    else:
-        same = [w for w in benches if w.branch == t.branch]
-        idle = [w for w in benches if w.status == "idle"]
-        lru = sorted(benches, key=lambda w: w.started_at or "")
-        slot = (same or idle or lru or [None])[0]
-        if slot is None:
-            wt_id = pool.add_slot(root, role="bench")
-            slot = _find_worktree(read_state(root), wt_id)
-    if slot.role != "bench":
-        out.print(f"[red]{slot.id} is a dev slot.[/red]")
-        raise typer.Exit(1)
-
-    wt_abs = root / slot.path
-    if not git_ops.fetch_quiet(cfg.remote, [t.branch], cwd=wt_abs):
-        out.print(f"[red]Couldn't fetch {cfg.remote}/{t.branch}.[/red]")
-        raise typer.Exit(1)
-    git_ops.run_git(["checkout", "--quiet", "--force", "--detach", f"{cfg.remote}/{t.branch}"], cwd=wt_abs)
-    git_ops.run_git(["clean", "-fdq"], cwd=wt_abs, check=False)
-    sha = git_ops.get_short_hash(cwd=wt_abs)
-    out.print(f"  [dim]>[/dim] {slot.id}: {t.label} @ {sha}")
-
-    n = int(slot.id.rsplit("-", 1)[-1])
-    env = {"LANE_BENCH_SLOT": str(n), **{k: v.format(n=n) for k, v in cfg.bench_env.items()}}
-    env_file = lane_dir(root) / "bench" / f"{slot.id}.env"
-    env_file.parent.mkdir(parents=True, exist_ok=True)
-    env_file.write_text("".join(f"export {k}={v}\n" for k, v in env.items()))
-
-    pool.sync_claude_settings(root, wt_abs)
-    pool.update_slot(root, slot.id, status="bench", branch=t.branch, task=f"{t.label} @ {sha}", started_at=now_iso())
-
-    if not no_setup and cfg.setup_script:
-        out.print("  [dim]>[/dim] running setup")
-        if not pool.run_setup(root, wt_abs, cfg):
-            out.print("  [yellow]setup failed[/yellow]")
 
     if print_path:
-        print(wt_abs)
+        print(r.path)
     else:
-        console.print(f"\n  [green]✓[/green] {slot.id} on {t.branch} @ {sha}\n  cd {wt_abs} && source {env_file}")
+        console.print(f"\n  [green]✓[/green] {r.wt_id} on {r.branch} @ {r.sha}\n  cd {r.path} && source {r.env_file}")
 
 
 # ── gc ──────────────────────────────────────────────────────────
@@ -565,42 +481,13 @@ def gc(
     entries = gcm.survey(root)
     state = read_state(root) if has_pool else None
 
+    rows, plan = gcm.plan(root, entries, state, include_dirty)
     table = Table(show_header=True, header_style="dim", box=None, pad_edge=False)
-    for col in ("Worktree", "Branch", "PR", "Changes", "Unpushed", "Plan"):
+    for col in ("Worktree", "Branch", "PR", "Plan"):
         table.add_column(col, no_wrap=True)
-
-    plan = []
-    keep_paths = set()
-    for e in entries:
-        slot = _find_worktree_safe(state, e.slot_id) if state and e.slot_id else None
-        if e.in_use:
-            why = "keep: a live session is using it"
-        elif slot and slot.status in ("busy", "claiming"):
-            why = "keep: lane agent running"
-        elif slot and slot.role == "bench":
-            why = "keep: bench slot"
-        elif slot and not e.finished:
-            why = "keep: lane slot"
-        elif not e.finished:
-            why = "keep: PR open" if e.pr_state == "OPEN" else "keep: no PR"
-        elif e.safe:
-            why = "release" if e.slot_id else "remove"
-        elif include_dirty:
-            why = "release" if e.slot_id else "back up + remove"
-        else:
-            why = "keep: unsaved work (--include-dirty)"
-        if why.startswith("keep"):
-            keep_paths.add(os.path.realpath(e.path))
-        else:
-            plan.append(e)
-        pr = f"{e.pr_state.lower()} #{e.pr_number}" if e.pr_state else "—"
-        name = os.path.relpath(e.path, root.parent) + (" [dim](nested)[/dim]" if e.nested else "")
-        table.add_row(name, e.branch or "(detached)", pr, str(e.dirty or ""), str(e.unpushed or ""), why)
+    for row in rows:
+        table.add_row(*row)
     (console if console.is_terminal else Console(width=220)).print(table)
-
-    # Removing a worktree deletes everything under it, including any nested worktree we're keeping.
-    plan = [e for e in plan if not any(k.startswith(os.path.realpath(e.path) + os.sep) for k in keep_paths)]
-    plan.sort(key=lambda e: len(e.path), reverse=True)
 
     stash_count = len(git_ops.run_git(["stash", "list"], cwd=root, check=False).stdout.splitlines())
     console.print(f"\n{len(plan)} to clean up, {len(entries) - len(plan)} kept, {stash_count} stashes.")
@@ -1086,6 +973,7 @@ def _status_styled(status: str) -> str:
         "done": "[yellow]DONE[/yellow]",
         "claiming": "[dim]CLAIM[/dim]",
         "held": "[cyan]HELD[/cyan]",
+        "creating": "[dim]NEW[/dim]",
         "bench": "[magenta]BENCH[/magenta]",
         "missing": "[red]MISSING[/red]",
         "error": "[red]ERROR[/red]",
