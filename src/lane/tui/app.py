@@ -1179,5 +1179,8 @@ def _status_styled(status: str, tick: int = 0) -> str:
         "idle": "[#00B894]● IDLE[/#00B894]",
         "done": "[#FDCB6E]● DONE[/#FDCB6E]",
         "claiming": "[dim]○ CLAIM[/dim]",
+        "held": "[#74B9FF]● HELD[/#74B9FF]",
+        "bench": "[#E17055]● BENCH[/#E17055]",
+        "missing": "[#FF6B6B]● MISSING[/#FF6B6B]",
         "error": "[#FF6B6B]● ERROR[/#FF6B6B]",
     }.get(status, status)

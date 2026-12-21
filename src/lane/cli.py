@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import os
-import re
 import secrets
 import subprocess
 from pathlib import Path
@@ -15,7 +14,7 @@ from rich.table import Table
 from lane import __version__
 from lane.config import LaneConfig, find_root, lane_dir, LANE_DIR
 from lane.state import PoolState, Worktree, read_state, write_state, with_state_lock, now_iso
-from lane import git_ops
+from lane import git_ops, pool
 from lane.runner import tmux_available, spawn_tmux, spawn_subprocess, kill_agent
 from lane.recovery import check_stale_workers
 
@@ -36,7 +35,10 @@ def init(
     holding: str = typer.Option("lane/idle", "--holding", help="Holding branch for idle worktrees."),
     remote: str = typer.Option("origin", "--remote", help="Git remote name."),
     agent_cmd: str = typer.Option("claude", "--agent-cmd", help="Agent command (space-separated)."),
-    setup_script: str = typer.Option(None, "--setup-script", help="Script to run in each worktree after creation."),
+    setup_script: str = typer.Option(None, "--setup-script", help="Script path or shell command run in each slot after creation and on `lane open`."),
+    branch_prefix: str = typer.Option(None, "--branch-prefix", help="Prefix for new branches (default: '<gh login>-')."),
+    max_slots: int = typer.Option(8, "--max-slots", help="Hard cap on dev slots."),
+    bench: int = typer.Option(0, "--bench", help="Bench slots to create for screenshots and test runs."),
 ):
     """Initialise a lane pool in the current git repo."""
     root = find_root()
@@ -88,40 +90,18 @@ def init(
         agent_cmd=agent_cmd.split(),
         use_tmux=tmux_available(),
         setup_script=setup_script,
+        branch_prefix=branch_prefix,
+        max_slots=max_slots,
     )
+    write_state(PoolState(version=1, config=cfg, worktrees=[]), root)
 
-    worktrees: list[Worktree] = []
+    for i in range(count + bench):
+        role = "dev" if i < count else "bench"
+        console.print(f"  Creating {role} slot...")
+        wt_id = pool.add_slot(root, role=role)
+        console.print(f"  [green]✓[/green] {wt_id}")
 
-    for i in range(1, count + 1):
-        wt_id = f"wt-{i:02d}"
-        wt_rel_path = os.path.join(cfg.pool_dir, wt_id)
-        wt_abs_path = str(root / wt_rel_path)
-        wt_branch = f"{holding}/{wt_id}"
-
-        console.print(f"  Creating worktree [bold]{wt_id}[/bold]...")
-        git_ops.create_worktree(wt_abs_path, wt_branch, remote_base, cwd=root)
-
-        worktrees.append(Worktree(
-            id=wt_id,
-            path=wt_rel_path,
-            status="idle",
-            branch=wt_branch,
-            last_released_at=now_iso(),
-        ))
-
-    # Copy Claude settings to each worktree so permissions carry over
-    _sync_claude_settings(root, worktrees)
-
-    if setup_script:
-        for wt in worktrees:
-            wt_abs = str(root / wt.path)
-            console.print(f"  Running setup script in {wt.id}...")
-            subprocess.run(["bash", setup_script], cwd=wt_abs, check=False)
-
-    state = PoolState(version=1, config=cfg, worktrees=worktrees)
-    write_state(state, root)
-
-    console.print(f"\n[green]Pool initialised with {count} worktrees.[/green]")
+    console.print(f"\n[green]Pool initialised with {count} dev and {bench} bench slots.[/green]")
     console.print(f"  Base:    {base}")
     console.print(f"  Holding: {holding}")
     console.print(f"  Agent:   {' '.join(cfg.agent_cmd)}")
@@ -135,111 +115,34 @@ def init(
 def task(
     description: str = typer.Argument(..., help="Task description for the agent."),
     task_id: str = typer.Option(None, "--id", help="Custom task ID (default: random hex)."),
-    branch_prefix: str = typer.Option("task/", "--branch-prefix", help="Branch name prefix."),
+    branch_prefix: str = typer.Option(None, "--branch-prefix", help="Branch name prefix (default: the pool's, usually '<gh login>-')."),
     background: bool = typer.Option(False, "--background", "--bg", help="Dispatch and return immediately."),
 ):
     """Dispatch a task to an idle worktree."""
-    import time
-
     root = find_root()
 
     if task_id is None:
         task_id = "t-" + secrets.token_hex(4)
+    prefix = branch_prefix if branch_prefix is not None else pool.branch_prefix(read_state(root).config)
+    branch_name = f"{prefix}{_slugify(description)}"
 
-    slug = _slugify(description)
-    branch_name = f"{branch_prefix}{slug}-{task_id}"
-
-    _step("Claiming idle worktree")
-    claimed_id: str | None = None
-    with with_state_lock(root) as state:
-        for wt in state.worktrees:
-            if wt.status == "idle":
-                wt.status = "claiming"
-                claimed_id = wt.id
-                break
-
-        if claimed_id is None:
-            console.print("[red]  No idle worktrees available.[/red] All slots are busy.")
-            raise typer.Exit(75)
-
-    _done(f"Claimed [bold]{claimed_id}[/bold]")
-
-    claimed_wt = next(w for w in state.worktrees if w.id == claimed_id)
-    wt_abs = str(root / claimed_wt.path)
-    remote = state.config.remote
-    base_ref = f"{remote}/{state.config.base_branch}"
-
-    _step(f"Fetching {remote} and creating branch")
-    try:
-        git_ops.fetch(remote, cwd=wt_abs)
-        git_ops.checkout_new_branch(branch_name, base_ref, cwd=wt_abs)
-    except Exception as e:
-        with with_state_lock(root) as state:
-            for wt in state.worktrees:
-                if wt.id == claimed_id:
-                    wt.status = "idle"
-                    wt.branch = f"{state.config.holding_branch}/{claimed_id}"
-                    break
-        console.print(f"[red]  Failed:[/red] {e}")
-        raise typer.Exit(1)
-
-    _done(f"Branch [dim]{branch_name}[/dim]")
-
-    log_file = os.path.join(str(root), state.config.logs_dir, f"{claimed_id}.log")
-    Path(log_file).parent.mkdir(parents=True, exist_ok=True)
-    Path(log_file).write_text("")
-    tmux_session = f"lane-{root.name}-{claimed_id}"
-
-    with with_state_lock(root) as state:
-        for wt in state.worktrees:
-            if wt.id == claimed_id:
-                wt.status = "busy"
-                wt.branch = branch_name
-                wt.task = description
-                wt.task_id = task_id
-                wt.log_path = log_file
-                wt.tmux_session = tmux_session
-                wt.started_at = now_iso()
-                break
-
-    _step("Starting agent")
-    if state.config.use_tmux and tmux_available():
-        pid = spawn_tmux(
-            session_name=tmux_session,
-            wt_id=claimed_id,
-            wt_path=wt_abs,
-            log_path=log_file,
-            agent_cmd=state.config.agent_cmd,
-            task=description,
-            root=root,
-        )
-    else:
-        pid = spawn_subprocess(
-            wt_id=claimed_id,
-            wt_path=wt_abs,
-            log_path=log_file,
-            agent_cmd=state.config.agent_cmd,
-            task=description,
-            root=root,
-        )
-
-    with with_state_lock(root) as state:
-        for wt in state.worktrees:
-            if wt.id == claimed_id:
-                wt.pid = pid
-                break
-
-    agent_name = " ".join(state.config.agent_cmd)
-    _done(f"Agent running ({agent_name}) · pid {pid}")
+    _step("Claiming a slot and creating the branch")
+    wt_id, err = _dispatch(root, branch_name, description, task_id, description)
+    if err:
+        console.print(f"[red]  {err}[/red]")
+        raise typer.Exit(75 if "No idle" in err else 1)
+    _done(f"Agent running in [bold]{wt_id}[/bold] on [dim]{branch_name}[/dim]")
 
     if background:
         console.print(f"\n  [dim]Task ID[/dim]  {task_id}")
-        console.print(f"  [dim]Attach[/dim]   lane attach {claimed_id}")
-        console.print(f"  [dim]Logs[/dim]     lane logs {claimed_id} -f")
+        console.print(f"  [dim]Attach[/dim]   lane attach {wt_id}")
+        console.print(f"  [dim]Logs[/dim]     lane logs {wt_id} -f")
         return
 
     console.print()
-    _stream_log(root, claimed_id, log_file, description, branch_name, task_id)
+    state = read_state(root)
+    wt = _find_worktree(state, wt_id)
+    _stream_log(root, wt_id, wt.log_path, description, branch_name, task_id)
 
 
 # ── status ──────────────────────────────────────────────────────
@@ -255,12 +158,12 @@ def status(
 
     root = find_root()
 
+    for note in pool.reconcile(root):
+        console.print(f"[yellow]{note}[/yellow]")
+
     while True:
         state = read_state(root)
-        stale = check_stale_workers(state, root)
-        if stale:
-            from lane.recovery import auto_recover
-            auto_recover(root, stale)
+        if check_stale_workers(state, root):
             state = read_state(root)
 
         if fmt == "json":
@@ -362,7 +265,10 @@ def release(
 ):
     """Manually release a worktree back to idle."""
     root = find_root()
-    _do_release(root, wt_id)
+    err = pool.release_slot(root, wt_id)
+    if err:
+        console.print(f"[red]Couldn't release {wt_id}:[/red] {err}\nIt's marked ERROR so nothing else gets dispatched to it.")
+        raise typer.Exit(1)
     console.print(f"[green]Released {wt_id}.[/green]")
 
 
@@ -462,6 +368,315 @@ def remove_wt(
         console.print(f"[red]{err}[/red]")
         raise typer.Exit(1)
     console.print(f"[green]Removed {wt_id}.[/green]")
+
+
+# ── open ────────────────────────────────────────────────────────
+
+@app.command(name="open")
+def open_cmd(
+    target: str = typer.Argument(..., help="Ticket (BDLS-1234), PR (#123 or a PR URL), branch, or a short description."),
+    claude: bool = typer.Option(False, "--claude", "-c", help="Start Claude in the slot (tmux) once it's ready."),
+    prompt: str = typer.Option(None, "--prompt", help="First prompt for Claude (implies --claude)."),
+    print_path: bool = typer.Option(False, "--print-path", "-p", help="Print only the path, for `cd $(lane open X -p)`."),
+    no_setup: bool = typer.Option(False, "--no-setup", help="Skip the setup script."),
+):
+    """Open a worktree for a ticket, PR or branch — reusing the one that already has it.
+
+    This is the front door for all work: a branch is only ever checked out once, so
+    two agents can't end up on it. With no idle slot, lane adds one up to max_slots.
+    """
+    from lane.resolve import resolve, ResolveError
+
+    root = find_root()
+    out = Console(stderr=True) if print_path else console
+    for note in pool.reconcile(root):
+        out.print(f"[yellow]{note}[/yellow]")
+    cfg = read_state(root).config
+
+    try:
+        t = resolve(root, cfg, target)
+    except ResolveError as e:
+        out.print(f"[red]{e}[/red]")
+        raise typer.Exit(1)
+
+    existing = git_ops.worktree_for_branch(t.branch, cwd=root)
+    if existing:
+        from lane.lease import read_lease, holder_alive
+        lease = read_lease(existing)
+        busy = f" — a Claude session (pid {lease.pid}) is working in it" if lease and holder_alive(lease) else ""
+        out.print(f"[cyan]{t.branch}[/cyan] is already open at [bold]{existing}[/bold]{busy}")
+        if print_path:
+            print(existing)
+        return
+
+    try:
+        slot = pool.claim_slot(root, task=t.label)
+    except pool.PoolFull as e:
+        out.print(f"[red]{e}[/red]")
+        raise typer.Exit(75)
+
+    wt_abs = root / slot.path
+    out.print(f"  [dim]>[/dim] {slot.id}: switching to [cyan]{t.branch}[/cyan]")
+    try:
+        git_ops.fetch_quiet(cfg.remote, [cfg.base_branch], cwd=wt_abs)
+        if t.exists:
+            git_ops.fetch_quiet(cfg.remote, [t.branch], cwd=wt_abs)
+        note = git_ops.switch_to_branch(t.branch, cfg.remote, f"{cfg.remote}/{cfg.base_branch}", wt_abs)
+    except subprocess.CalledProcessError as e:
+        pool.unclaim(root, slot.id)
+        out.print(f"[red]Git setup failed:[/red] {(e.stderr or '').strip()}")
+        raise typer.Exit(1)
+    if note:
+        out.print(f"  [dim]{note}[/dim]")
+
+    pool.sync_claude_settings(root, wt_abs)
+    pool.update_slot(root, slot.id, status="held", branch=t.branch, task=t.label, started_at=now_iso())
+
+    if not no_setup and cfg.setup_script:
+        out.print("  [dim]>[/dim] running setup")
+        if not pool.run_setup(root, wt_abs, cfg):
+            out.print("  [yellow]setup failed — the slot is open but may need `yarn install` or similar[/yellow]")
+
+    if claude or prompt:
+        log_file = os.path.join(str(root), cfg.logs_dir, f"{slot.id}.log")
+        Path(log_file).parent.mkdir(parents=True, exist_ok=True)
+        tmux_session = f"lane-{root.name}-{slot.id}"
+        pool.update_slot(root, slot.id, status="busy", tmux_session=tmux_session, log_path=log_file)
+        pid = _spawn(cfg, tmux_session, slot.id, str(wt_abs), log_file, list(cfg.agent_cmd), prompt or "", root)
+        pool.update_slot(root, slot.id, pid=pid)
+        out.print(f"  [green]✓[/green] Claude running — [bold]lane attach {slot.id}[/bold]")
+
+    if print_path:
+        print(wt_abs)
+    else:
+        console.print(f"\n  [green]✓[/green] {slot.id} ready\n  cd {wt_abs}\n  [dim]lane release {slot.id} when the PR is done[/dim]")
+
+
+# ── bench ───────────────────────────────────────────────────────
+
+@app.command()
+def bench(
+    target: str = typer.Argument(None, help="PR, ticket or branch to show. Omit to list bench slots; 'add' to add one."),
+    slot_id: str = typer.Option(None, "--slot", "-s", help="Bench slot to use (default: one already on it, else idle, else least recently used)."),
+    no_setup: bool = typer.Option(False, "--no-setup", help="Skip the setup script."),
+    print_path: bool = typer.Option(False, "--print-path", "-p", help="Print only the path."),
+):
+    """Bench slots: clean, ready checkouts for PR media and test runs.
+
+    A bench slot checks out the pushed tip of a branch *detached*, so it never takes
+    the branch from the worktree you're coding in, and nothing commits from it.
+    Each slot gets its own env file (ports, DB name) from `bench_env`, so two can run at once.
+    """
+    from lane.resolve import resolve, ResolveError
+
+    root = find_root()
+    out = Console(stderr=True) if print_path else console
+    state = read_state(root)
+    cfg = state.config
+    benches = [w for w in state.worktrees if w.role == "bench"]
+
+    if target is None:
+        if not benches:
+            console.print("No bench slots. Add one with [bold]lane bench add[/bold].")
+            return
+        for w in benches:
+            console.print(f"  {w.id}  {_status_styled(w.status)}  {w.task or '—'}  [dim]{root / w.path}[/dim]")
+        return
+    if target == "add":
+        wt_id = pool.add_slot(root, role="bench")
+        console.print(f"[green]Added {wt_id}.[/green]")
+        return
+
+    try:
+        t = resolve(root, cfg, target)
+    except ResolveError as e:
+        out.print(f"[red]{e}[/red]")
+        raise typer.Exit(1)
+    if not t.exists:
+        out.print(f"[red]{target} has no branch on {cfg.remote} yet — push it first.[/red]")
+        raise typer.Exit(1)
+
+    if slot_id:
+        slot = _find_worktree(state, slot_id)
+    else:
+        same = [w for w in benches if w.branch == t.branch]
+        idle = [w for w in benches if w.status == "idle"]
+        lru = sorted(benches, key=lambda w: w.started_at or "")
+        slot = (same or idle or lru or [None])[0]
+        if slot is None:
+            wt_id = pool.add_slot(root, role="bench")
+            slot = _find_worktree(read_state(root), wt_id)
+    if slot.role != "bench":
+        out.print(f"[red]{slot.id} is a dev slot.[/red]")
+        raise typer.Exit(1)
+
+    wt_abs = root / slot.path
+    if not git_ops.fetch_quiet(cfg.remote, [t.branch], cwd=wt_abs):
+        out.print(f"[red]Couldn't fetch {cfg.remote}/{t.branch}.[/red]")
+        raise typer.Exit(1)
+    git_ops.run_git(["checkout", "--quiet", "--force", "--detach", f"{cfg.remote}/{t.branch}"], cwd=wt_abs)
+    git_ops.run_git(["clean", "-fdq"], cwd=wt_abs, check=False)
+    sha = git_ops.get_short_hash(cwd=wt_abs)
+    out.print(f"  [dim]>[/dim] {slot.id}: {t.label} @ {sha}")
+
+    n = int(slot.id.rsplit("-", 1)[-1])
+    env = {"LANE_BENCH_SLOT": str(n), **{k: v.format(n=n) for k, v in cfg.bench_env.items()}}
+    env_file = lane_dir(root) / "bench" / f"{slot.id}.env"
+    env_file.parent.mkdir(parents=True, exist_ok=True)
+    env_file.write_text("".join(f"export {k}={v}\n" for k, v in env.items()))
+
+    pool.sync_claude_settings(root, wt_abs)
+    pool.update_slot(root, slot.id, status="bench", branch=t.branch, task=f"{t.label} @ {sha}", started_at=now_iso())
+
+    if not no_setup and cfg.setup_script:
+        out.print("  [dim]>[/dim] running setup")
+        if not pool.run_setup(root, wt_abs, cfg):
+            out.print("  [yellow]setup failed[/yellow]")
+
+    if print_path:
+        print(wt_abs)
+    else:
+        console.print(f"\n  [green]✓[/green] {slot.id} on {t.branch} @ {sha}\n  cd {wt_abs} && source {env_file}")
+
+
+# ── gc ──────────────────────────────────────────────────────────
+
+@app.command()
+def gc(
+    yes: bool = typer.Option(False, "--yes", "-y", help="Actually remove. Without it, gc only reports."),
+    include_dirty: bool = typer.Option(False, "--include-dirty", help="Also remove finished worktrees with uncommitted or unpushed work (kept under refs/lane-backup/ first)."),
+    stashes: bool = typer.Option(False, "--stashes", help="Archive the shared stash list to refs/lane-stash/ and clear it."),
+):
+    """Remove worktrees whose PR has merged or closed, and report the rest.
+
+    Worktrees another live session is using are never touched. Every removed branch
+    tip is kept under refs/lane-backup/<date>/ so nothing is lost.
+    """
+    from lane import gc as gcm
+
+    root = find_root()
+    has_pool = (lane_dir(root) / "state.json").exists()
+    if has_pool:
+        for note in pool.reconcile(root):
+            console.print(f"[yellow]{note}[/yellow]")
+    git_ops.run_git(["worktree", "prune"], cwd=root, check=False)
+
+    console.print("Checking PR state for every worktree...")
+    entries = gcm.survey(root)
+    state = read_state(root) if has_pool else None
+
+    table = Table(show_header=True, header_style="dim", box=None, pad_edge=False)
+    for col in ("Worktree", "Branch", "PR", "Changes", "Unpushed", "Plan"):
+        table.add_column(col, no_wrap=True)
+
+    plan = []
+    keep_paths = set()
+    for e in entries:
+        slot = _find_worktree_safe(state, e.slot_id) if state and e.slot_id else None
+        if e.in_use:
+            why = "keep: a live session is using it"
+        elif slot and slot.status in ("busy", "claiming"):
+            why = "keep: lane agent running"
+        elif slot and slot.role == "bench":
+            why = "keep: bench slot"
+        elif slot and not e.finished:
+            why = "keep: lane slot"
+        elif not e.finished:
+            why = "keep: PR open" if e.pr_state == "OPEN" else "keep: no PR"
+        elif e.safe:
+            why = "release" if e.slot_id else "remove"
+        elif include_dirty:
+            why = "release" if e.slot_id else "back up + remove"
+        else:
+            why = "keep: unsaved work (--include-dirty)"
+        if why.startswith("keep"):
+            keep_paths.add(os.path.realpath(e.path))
+        else:
+            plan.append(e)
+        pr = f"{e.pr_state.lower()} #{e.pr_number}" if e.pr_state else "—"
+        name = os.path.relpath(e.path, root.parent) + (" [dim](nested)[/dim]" if e.nested else "")
+        table.add_row(name, e.branch or "(detached)", pr, str(e.dirty or ""), str(e.unpushed or ""), why)
+    (console if console.is_terminal else Console(width=220)).print(table)
+
+    # Removing a worktree deletes everything under it, including any nested worktree we're keeping.
+    plan = [e for e in plan if not any(k.startswith(os.path.realpath(e.path) + os.sep) for k in keep_paths)]
+    plan.sort(key=lambda e: len(e.path), reverse=True)
+
+    stash_count = len(git_ops.run_git(["stash", "list"], cwd=root, check=False).stdout.splitlines())
+    console.print(f"\n{len(plan)} to clean up, {len(entries) - len(plan)} kept, {stash_count} stashes.")
+    if not yes:
+        console.print("[dim]Dry run. Re-run with --yes to do it (add --stashes to archive the stash list).[/dim]")
+        return
+
+    before = gcm.free_bytes(root)
+    for e in plan:
+        result = gcm.remove(root, e, include_dirty)
+        console.print(f"  {os.path.relpath(e.path, root.parent)}: {result}")
+    git_ops.run_git(["worktree", "prune"], cwd=root, check=False)
+    if stashes:
+        n = gcm.archive_stashes(root)
+        console.print(f"  archived {n} stashes under refs/lane-stash/ (list in .lane/stash-archive-*.txt)")
+    freed = (gcm.free_bytes(root) - before) / 1e9
+    console.print(f"\n[green]Done.[/green] Freed about {freed:.1f} GB.")
+
+
+# ── hooks ───────────────────────────────────────────────────────
+
+@app.command(hidden=True)
+def hook(event: str = typer.Argument(..., help="session-start, session-end, pre-tool-use, worktree-create, worktree-remove")):
+    """Internal: Claude Code hook entry point (event JSON on stdin)."""
+    from lane import hooks
+    raise typer.Exit(hooks.main(event))
+
+
+@app.command()
+def hooks(
+    action: str = typer.Argument("install", help="install or uninstall"),
+    settings: Path = typer.Option(Path.home() / ".claude" / "settings.json", "--settings", help="Claude settings file."),
+):
+    """Install lane's Claude Code hooks: one session per worktree, no git stash, pooled worktrees."""
+    from lane import hooks as hk
+    if action == "uninstall":
+        hk.uninstall(settings)
+        console.print(f"[green]Removed lane hooks from {settings}.[/green]")
+        return
+    hk.install(settings)
+    console.print(f"[green]Installed lane hooks in {settings}.[/green]")
+    console.print("  SessionStart/End  take and drop a lease on the worktree")
+    console.print("  PreToolUse(Bash)  block git stash, and branch/history changes in a worktree another session owns")
+    console.print("  WorktreeCreate    Claude's --worktree and subagent worktrees come from the lane pool")
+
+
+# ── config ──────────────────────────────────────────────────────
+
+@app.command(name="config")
+def config_cmd(
+    key: str = typer.Argument(None, help="Setting to show or change."),
+    value: str = typer.Argument(None, help="New value (JSON for lists and dicts)."),
+):
+    """Show or change pool settings, e.g. `lane config setup_script "yarn install"`."""
+    import json as json_mod
+    root = find_root()
+    if key is None:
+        console.print_json(json_mod.dumps(read_state(root).config.to_dict()))
+        return
+    if key not in LaneConfig.__dataclass_fields__:
+        console.print(f"[red]Unknown setting {key}.[/red] Known: {', '.join(LaneConfig.__dataclass_fields__)}")
+        raise typer.Exit(1)
+    with with_state_lock(root) as state:
+        if value is None:
+            console.print(repr(getattr(state.config, key)))
+            return
+        current = getattr(state.config, key)
+        if isinstance(current, (bool, int, list, dict)) or current is None and value in ("null", "none"):
+            try:
+                parsed = json_mod.loads(value)
+            except ValueError:
+                parsed = value
+        else:
+            parsed = value
+        setattr(state.config, key, parsed)
+    console.print(f"[green]{key}[/green] = {parsed!r}")
 
 
 # ── ticket pipeline ─────────────────────────────────────────────
@@ -681,8 +896,8 @@ def _continue_worktree(root: Path, wt_id: str, prompt: str | None = None) -> tup
         return (wt_id, f"Worktree {wt_id} not found")
     if wt.status == "busy":
         return (wt_id, f"{wt_id} already has a running agent — attach instead")
-    if wt.status == "idle":
-        return (wt_id, f"{wt_id} is idle — use `lane task` to dispatch")
+    if wt.status in ("idle", "claiming", "missing"):
+        return (wt_id, f"{wt_id} is {wt.status} — use `lane task` or `lane open` instead")
 
     # Sync Claude settings before spawning
     _sync_claude_settings(root, [wt])
@@ -724,34 +939,8 @@ def _continue_worktree(root: Path, wt_id: str, prompt: str | None = None) -> tup
 
 
 def _sync_claude_settings(root: Path, worktrees: list[Worktree]) -> None:
-    """Copy .claude/ settings from the main repo into each worktree.
-
-    This ensures permissions, MCP config, and other settings carry over
-    so Claude doesn't re-ask for every tool approval.
-    """
-    import shutil
-    claude_dir = root / ".claude"
-    if not claude_dir.exists():
-        return
-
     for wt in worktrees:
-        wt_abs = root / wt.path
-        wt_claude = wt_abs / ".claude"
-        wt_claude.mkdir(parents=True, exist_ok=True)
-        # Copy settings files (not the entire directory — avoid caches)
-        for name in ["settings.json", "settings.local.json", "CLAUDE.md"]:
-            src = claude_dir / name
-            if src.exists():
-                shutil.copy2(src, wt_claude / name)
-
-    # Also copy project-level CLAUDE.md from root
-    claude_md = root / "CLAUDE.md"
-    if claude_md.exists():
-        for wt in worktrees:
-            wt_abs = root / wt.path
-            dst = wt_abs / "CLAUDE.md"
-            if not dst.exists():
-                shutil.copy2(claude_md, dst)
+        pool.sync_claude_settings(root, root / wt.path)
 
 
 def _find_worktree(state: PoolState, wt_id: str) -> Worktree:
@@ -772,55 +961,7 @@ def _find_worktree_safe(state: PoolState, wt_id: str) -> Worktree | None:
 
 def _do_release(root: Path, wt_id: str, quiet: bool = False) -> None:
     """Perform the full release cycle for a worktree."""
-    state = read_state(root)
-    wt = _find_worktree_safe(state, wt_id)
-    if wt is None:
-        return
-
-    cfg = state.config
-
-    if wt.status == "idle":
-        return
-
-    wt_abs = str(root / wt.path)
-
-    # Auto-commit any uncommitted work
-    try:
-        if git_ops.has_uncommitted_changes(cwd=wt_abs):
-            task_desc = wt.task or "unknown task"
-            git_ops.add_all(cwd=wt_abs)
-            git_ops.commit(f"WIP: {task_desc} [lane autosave]", cwd=wt_abs)
-    except Exception:
-        pass
-
-    # Push if configured
-    if cfg.push_on_release and wt.branch:
-        try:
-            git_ops.push(cfg.remote, wt.branch, cwd=wt_abs)
-        except Exception:
-            pass
-
-    # Reset to per-worktree holding branch (no fetch needed — use local base)
-    wt_holding = f"{cfg.holding_branch}/{wt_id}"
-    try:
-        git_ops.checkout_new_branch(wt_holding, f"{cfg.remote}/{cfg.base_branch}", cwd=wt_abs)
-    except Exception:
-        pass
-
-    # Update state under lock
-    with with_state_lock(root) as locked_state:
-        for w in locked_state.worktrees:
-            if w.id == wt_id:
-                w.status = "idle"
-                w.branch = wt_holding
-                w.task = None
-                w.task_id = None
-                w.pid = None
-                w.tmux_session = None
-                w.log_path = None
-                w.started_at = None
-                w.last_released_at = now_iso()
-                break
+    pool.release_slot(root, wt_id)
 
 
 def _step(msg: str) -> None:
@@ -908,7 +1049,9 @@ def _print_status_table(state: PoolState) -> None:
     error = sum(1 for w in state.worktrees if w.status == "error")
     total = len(state.worktrees)
 
-    console.print(f"\n[bold]lane[/bold] — pool={total}  [blue]busy={busy}[/blue]  [green]idle={idle}[/green]  [red]errors={error}[/red]\n")
+    held = sum(1 for w in state.worktrees if w.status == "held")
+    bench = sum(1 for w in state.worktrees if w.role == "bench")
+    console.print(f"\n[bold]lane[/bold] — pool={total}  [blue]busy={busy}[/blue]  [cyan]held={held}[/cyan]  [green]idle={idle}[/green]  [magenta]bench={bench}[/magenta]  [red]errors={error}[/red]\n")
 
     table = Table(show_header=True, header_style="dim", box=None, pad_edge=False)
     table.add_column("ID", style="dim", width=8)
@@ -934,6 +1077,9 @@ def _status_styled(status: str) -> str:
         "busy": "[blue]BUSY[/blue]",
         "done": "[yellow]DONE[/yellow]",
         "claiming": "[dim]CLAIM[/dim]",
+        "held": "[cyan]HELD[/cyan]",
+        "bench": "[magenta]BENCH[/magenta]",
+        "missing": "[red]MISSING[/red]",
         "error": "[red]ERROR[/red]",
     }.get(status, status)
 
@@ -953,51 +1099,13 @@ def _elapsed(started_at: str | None) -> str:
         return "—"
 
 
-def _slugify(text: str, max_len: int = 30) -> str:
-    slug = text.lower().strip()
-    slug = re.sub(r"[^a-z0-9\s-]", "", slug)
-    slug = re.sub(r"[\s-]+", "-", slug)
-    slug = slug.strip("-")[:max_len].rstrip("-")
-    return slug or "task"
+_slugify = pool.slugify
 
 
 def add_worktree_headless(root: Path) -> tuple[str, str | None]:
     """Add a new worktree to the pool. Returns (wt_id, error_msg)."""
     try:
-        state = read_state(root)
-        cfg = state.config
-
-        # Find next ID
-        existing_nums = []
-        for wt in state.worktrees:
-            m = re.match(r'wt-(\d+)', wt.id)
-            if m:
-                existing_nums.append(int(m.group(1)))
-        next_num = max(existing_nums, default=0) + 1
-        wt_id = f"wt-{next_num:02d}"
-
-        wt_rel_path = os.path.join(cfg.pool_dir, wt_id)
-        wt_abs_path = str(root / wt_rel_path)
-        wt_branch = f"{cfg.holding_branch}/{wt_id}"
-        remote_base = f"{cfg.remote}/{cfg.base_branch}"
-
-        git_ops.fetch(cfg.remote, cwd=root)
-        git_ops.create_worktree(wt_abs_path, wt_branch, remote_base, cwd=root)
-
-        new_wt = Worktree(
-            id=wt_id,
-            path=wt_rel_path,
-            status="idle",
-            branch=wt_branch,
-            last_released_at=now_iso(),
-        )
-
-        _sync_claude_settings(root, [new_wt])
-
-        with with_state_lock(root) as locked:
-            locked.worktrees.append(new_wt)
-
-        return (wt_id, None)
+        return (pool.add_slot(root), None)
     except Exception as e:
         return ("", str(e))
 
@@ -1009,14 +1117,13 @@ def remove_worktree_headless(root: Path, wt_id: str) -> str | None:
         wt = _find_worktree_safe(state, wt_id)
         if not wt:
             return f"Worktree {wt_id} not found"
-        if wt.status not in ("idle", "done"):
-            return f"{wt_id} is {wt.status} — stop it first"
+        if wt.status not in ("idle", "done", "missing", "bench"):
+            return f"{wt_id} is {wt.status} — release it first"
 
         wt_abs = str(root / wt.path)
         git_ops.remove_worktree(wt_abs, cwd=root, force=True)
         git_ops.run_git(["worktree", "prune"], cwd=root, check=False)
-        branch = f"{state.config.holding_branch}/{wt_id}"
-        git_ops.run_git(["branch", "-D", branch], cwd=root, check=False)
+        git_ops.run_git(["branch", "-D", pool.holding_branch(state.config, wt_id)], cwd=root, check=False)
 
         with with_state_lock(root) as locked:
             locked.worktrees = [w for w in locked.worktrees if w.id != wt_id]
@@ -1029,158 +1136,66 @@ def remove_worktree_headless(root: Path, wt_id: str) -> str | None:
 def dispatch_pr_headless(root: Path, pr_number: int, pr_branch: str, prompt: str) -> tuple[str, str | None]:
     """Dispatch a PR review task — checks out the PR branch instead of creating a new one."""
     try:
-        return _dispatch_pr_impl(root, pr_number, pr_branch, prompt)
+        return _dispatch(root, pr_branch, f"PR #{pr_number}", f"pr-{pr_number}", prompt)
     except Exception as e:
         return ("", str(e))
-
-
-def _dispatch_pr_impl(root: Path, pr_number: int, pr_branch: str, prompt: str) -> tuple[str, str | None]:
-    task_id = f"pr-{pr_number}"
-    description = f"PR #{pr_number}"
-
-    claimed_id: str | None = None
-    with with_state_lock(root) as state:
-        for wt in state.worktrees:
-            if wt.status == "idle":
-                wt.status = "claiming"
-                claimed_id = wt.id
-                break
-    if claimed_id is None:
-        return ("", "No idle worktrees — all slots busy")
-
-    state = read_state(root)
-    claimed_wt = _find_worktree_safe(state, claimed_id)
-    if not claimed_wt:
-        return ("", f"Worktree {claimed_id} disappeared")
-    wt_abs = str(root / claimed_wt.path)
-    remote = state.config.remote
-
-    _sync_claude_settings(root, [claimed_wt])
-
-    try:
-        git_ops.fetch(remote, cwd=wt_abs)
-        # Checkout the existing PR branch
-        git_ops.checkout_new_branch(pr_branch, f"{remote}/{pr_branch}", cwd=wt_abs)
-    except Exception as e:
-        with with_state_lock(root) as state:
-            wt = _find_worktree_safe(state, claimed_id)
-            if wt:
-                wt.status = "idle"
-                wt.branch = f"{state.config.holding_branch}/{claimed_id}"
-        return (claimed_id, f"Git setup failed: {e}")
-
-    log_file = os.path.join(str(root), state.config.logs_dir, f"{claimed_id}.log")
-    Path(log_file).parent.mkdir(parents=True, exist_ok=True)
-    Path(log_file).write_text("")
-    tmux_session = f"lane-{root.name}-{claimed_id}"
-
-    with with_state_lock(root) as state:
-        wt = _find_worktree_safe(state, claimed_id)
-        if wt:
-            wt.status = "busy"
-            wt.branch = pr_branch
-            wt.task = description
-            wt.task_id = task_id
-            wt.log_path = log_file
-            wt.tmux_session = tmux_session
-            wt.started_at = now_iso()
-
-    if state.config.use_tmux and tmux_available():
-        pid = spawn_tmux(
-            session_name=tmux_session, wt_id=claimed_id, wt_path=wt_abs,
-            log_path=log_file, agent_cmd=state.config.agent_cmd,
-            task=prompt, root=root,
-        )
-    else:
-        pid = spawn_subprocess(
-            wt_id=claimed_id, wt_path=wt_abs, log_path=log_file,
-            agent_cmd=state.config.agent_cmd, task=prompt, root=root,
-        )
-
-    with with_state_lock(root) as state:
-        wt = _find_worktree_safe(state, claimed_id)
-        if wt:
-            wt.pid = pid
-
-    return (claimed_id, None)
 
 
 def dispatch_task_headless(root: Path, description: str) -> tuple[str, str | None]:
     """Dispatch a task without any console output. Returns (wt_id, error_msg)."""
     try:
-        return _dispatch_task_impl(root, description)
+        task_id = "t-" + secrets.token_hex(4)
+        branch = pool.branch_prefix(read_state(root).config) + _slugify(description)
+        return _dispatch(root, branch, description, task_id, description)
     except Exception as e:
         return ("", str(e))
 
 
-def _dispatch_task_impl(root: Path, description: str) -> tuple[str, str | None]:
-    task_id = "t-" + secrets.token_hex(4)
-    slug = _slugify(description)
-    branch_name = f"task/{slug}-{task_id}"
+def _dispatch(root: Path, branch: str, description: str, task_id: str, prompt: str) -> tuple[str, str | None]:
+    """Claim a slot, put it on `branch` and start the agent in it. Returns (wt_id, error_msg).
 
-    claimed_id: str | None = None
-    with with_state_lock(root) as state:
-        for wt in state.worktrees:
-            if wt.status == "idle":
-                wt.status = "claiming"
-                claimed_id = wt.id
-                break
-    if claimed_id is None:
-        return ("", "No idle worktrees — all slots busy")
-
-    state = read_state(root)
-    claimed_wt = _find_worktree_safe(state, claimed_id)
-    if not claimed_wt:
-        return ("", f"Worktree {claimed_id} disappeared")
-    wt_abs = str(root / claimed_wt.path)
-    remote = state.config.remote
-    base_ref = f"{remote}/{state.config.base_branch}"
-
-    # Sync Claude settings so permissions carry over
-    _sync_claude_settings(root, [claimed_wt])
+    A branch that's already checked out somewhere is never opened a second time:
+    two agents on one branch is exactly the clash this avoids.
+    """
+    existing = git_ops.worktree_for_branch(branch, cwd=root)
+    if existing:
+        return ("", f"{branch} is already checked out at {existing}")
 
     try:
-        git_ops.fetch(remote, cwd=wt_abs)
-        git_ops.checkout_new_branch(branch_name, base_ref, cwd=wt_abs)
-    except Exception as e:
-        with with_state_lock(root) as state:
-            wt = _find_worktree_safe(state, claimed_id)
-            if wt:
-                wt.status = "idle"
-                wt.branch = f"{state.config.holding_branch}/{claimed_id}"
-        return (claimed_id, f"Git setup failed: {e}")
+        slot = pool.claim_slot(root, task=description)
+    except pool.PoolFull as e:
+        return ("", str(e))
 
-    log_file = os.path.join(str(root), state.config.logs_dir, f"{claimed_id}.log")
+    state = read_state(root)
+    cfg = state.config
+    wt_abs = root / slot.path
+    pool.sync_claude_settings(root, wt_abs)
+
+    try:
+        git_ops.fetch_quiet(cfg.remote, [cfg.base_branch], cwd=wt_abs)
+        git_ops.fetch_quiet(cfg.remote, [branch], cwd=wt_abs)
+        git_ops.switch_to_branch(branch, cfg.remote, f"{cfg.remote}/{cfg.base_branch}", wt_abs)
+    except Exception as e:
+        pool.unclaim(root, slot.id)
+        return (slot.id, f"Git setup failed: {getattr(e, 'stderr', '') or e}")
+
+    log_file = os.path.join(str(root), cfg.logs_dir, f"{slot.id}.log")
     Path(log_file).parent.mkdir(parents=True, exist_ok=True)
     Path(log_file).write_text("")
-    tmux_session = f"lane-{root.name}-{claimed_id}"
+    tmux_session = f"lane-{root.name}-{slot.id}"
 
-    with with_state_lock(root) as state:
-        wt = _find_worktree_safe(state, claimed_id)
-        if wt:
-            wt.status = "busy"
-            wt.branch = branch_name
-            wt.task = description
-            wt.task_id = task_id
-            wt.log_path = log_file
-            wt.tmux_session = tmux_session
-            wt.started_at = now_iso()
+    pool.update_slot(root, slot.id, status="busy", branch=branch, task=description, task_id=task_id,
+                     log_path=log_file, tmux_session=tmux_session, started_at=now_iso())
 
-    if state.config.use_tmux and tmux_available():
-        pid = spawn_tmux(
-            session_name=tmux_session, wt_id=claimed_id, wt_path=wt_abs,
-            log_path=log_file, agent_cmd=state.config.agent_cmd,
-            task=description, root=root,
-        )
-    else:
-        pid = spawn_subprocess(
-            wt_id=claimed_id, wt_path=wt_abs, log_path=log_file,
-            agent_cmd=state.config.agent_cmd, task=description, root=root,
-        )
+    pid = _spawn(cfg, tmux_session, slot.id, str(wt_abs), log_file, list(cfg.agent_cmd), prompt, root)
+    pool.update_slot(root, slot.id, pid=pid)
+    return (slot.id, None)
 
-    with with_state_lock(root) as state:
-        wt = _find_worktree_safe(state, claimed_id)
-        if wt:
-            wt.pid = pid
 
-    return (claimed_id, None)
+def _spawn(cfg: LaneConfig, tmux_session: str, wt_id: str, wt_abs: str, log_file: str,
+           agent_cmd: list[str], prompt: str, root: Path) -> int:
+    if cfg.use_tmux and tmux_available():
+        return spawn_tmux(session_name=tmux_session, wt_id=wt_id, wt_path=wt_abs, log_path=log_file,
+                          agent_cmd=agent_cmd, task=prompt, root=root)
+    return spawn_subprocess(wt_id=wt_id, wt_path=wt_abs, log_path=log_file,
+                            agent_cmd=agent_cmd, task=prompt, root=root)

@@ -17,7 +17,8 @@ from lane.config import LaneConfig, state_path, lock_path
 class Worktree:
     id: str
     path: str
-    status: str = "idle"  # idle, claiming, busy, releasing, error
+    status: str = "idle"  # idle, claiming, held, busy, done, bench, missing, error
+    role: str = "dev"  # dev: takes branches; bench: detached checkouts for media and tests
     branch: str = ""
     task: str | None = None
     task_id: str | None = None
@@ -26,6 +27,7 @@ class Worktree:
     log_path: str | None = None
     started_at: str | None = None
     last_released_at: str | None = None
+    claimed_at: str | None = None
 
     def to_dict(self) -> dict:
         return asdict(self)

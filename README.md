@@ -21,7 +21,7 @@ cd lane && uv sync && uv run lane --help
 
 To update:
 ```bash
-uv tool install --force git+https://github.com/stewardwilf/lane.git
+uv tool install --force git+https://github.com/stewardwilf/lane.git && lane hooks install
 ```
 
 **Prerequisites:** git >= 2.20, python >= 3.11. tmux is installed automatically via Homebrew during `lane init` if missing.
@@ -52,6 +52,11 @@ From the dashboard:
 | Command | Description |
 |---|---|
 | `lane init` | Create N worktrees in the current repo |
+| `lane open <ticket\|#PR\|branch>` | Open a worktree for it, reusing the one that already has the branch |
+| `lane bench [<PR\|branch>]` | Show a PR's pushed tip in a bench slot for media and test runs |
+| `lane gc [--yes]` | Remove worktrees whose PR merged or closed (dry run by default) |
+| `lane hooks install` | Install the Claude Code hooks (see below) |
+| `lane config [key] [value]` | Show or change pool settings |
 | `lane task <description>` | Dispatch a task to an idle worktree |
 | `lane dashboard` | Open the TUI dashboard |
 | `lane attach <wt-id>` | Attach to a Claude session (full interactive) |
@@ -72,6 +77,51 @@ From the dashboard:
 | `lane approve <id>` | Approve a ticket parked on the risk gate and requeue |
 | `lane requeue <id>` | Send a needs-human/done ticket back to the queue |
 | `lane logs-ticket <id> [-f]` | Tail a ticket's headless run log |
+
+## One worktree per branch, one session per worktree
+
+Running lots of agents in parallel goes wrong in three ways: worktrees pile up until the disk is full, two sessions end up in the same checkout and switch branches under each other, and the shared `git stash` list lets one agent pop another's changes. Lane handles all three.
+
+**`lane open` is the way in.** Give it a ticket, PR or branch:
+
+```bash
+lane open BDLS-1234          # reuses the branch already made for the ticket, or creates <prefix>BDLS-1234
+lane open #12235             # the PR's head branch
+cd "$(lane open BDLS-1234 -p)"
+lane open BDLS-1234 --prompt "pick up the review comments"   # also starts Claude in tmux
+```
+
+If any worktree (lane's or not) already has that branch, you get its path back instead of a second copy. Otherwise lane takes an idle slot, switching branches without ever discarding commits. With no idle slot it adds one, up to `max_slots`. At the cap it refuses and points you at `lane gc`.
+
+**Slots are cheap.** On macOS a new slot is an APFS copy-on-write clone of the main checkout, including `node_modules` and generated files, so it takes almost no disk until it diverges. Then `git` rewrites only the files that differ.
+
+**Hooks (`lane hooks install`)** add these to `~/.claude/settings.json`:
+
+| Hook | What it does |
+|---|---|
+| SessionStart / SessionEnd | Takes and drops a lease on the checkout. A second session in the same checkout is warned on start. |
+| PreToolUse (Bash) | Blocks `git stash` (shared by every worktree; commit WIP instead). Blocks checkout, switch, reset, rebase, commit, push and friends when another live session holds the checkout's lease. |
+| WorktreeCreate / WorktreeRemove | Claude Code's `--worktree` and subagent worktrees come from the lane pool. In repos without a pool, they go under the main checkout and are never nested inside another worktree. |
+
+The lease lives in the checkout's own git dir, so it covers every worktree whether lane made it or not. Every hook fails open, so a lane bug never breaks a session.
+
+**`lane gc`** checks every worktree's PR. Worktrees whose PR merged or closed, with no uncommitted or unpushed work and no live session, get removed (lane slots are released instead). Every deleted branch tip is kept under `refs/lane-backup/<date>/`. `--include-dirty` commits leftover work into that backup first. `--stashes` moves the stash list to `refs/lane-stash/` (apply one with `git stash apply refs/lane-stash/<stamp>/<n>`).
+
+### Bench slots
+
+Bench slots are kept clean and set up for PR media and test runs, and never used for coding:
+
+```bash
+lane bench add                # create one (or `lane init --bench 2`)
+lane bench #12235             # fetch and check out the PR's pushed tip, run setup
+                              # then prints: cd <slot> && source .lane/bench/<slot>.env
+```
+
+The checkout is detached, so a bench slot never takes the branch from the worktree you're coding in, and nothing gets committed from it. Each slot gets an env file built from `bench_env` (`{n}` is the slot number), so two can run Storybook or an app side by side:
+
+```bash
+lane config bench_env '{"STORYBOOK_PORT": "60{n}6", "EMPLOYER_APP_PORT": "40{n}2"}'
+```
 
 ## Ticket pipeline
 
@@ -154,14 +204,14 @@ IDLE ──[n/i dispatch]──> BUSY ──[Claude exits]──> DONE ──[i/
 ```
 
 1. **`lane init`** creates N worktrees pinned to holding branches forked from your base. Once per project.
-2. **`lane task`** (or `n` / `i` in dashboard) atomically claims an idle worktree, creates a `task/<slug>` branch, launches interactive Claude in a tmux session.
+2. **`lane task`** (or `n` / `i` in dashboard) atomically claims an idle worktree, creates a `<prefix><slug>` branch (prefix defaults to your GitHub login plus `-`), launches interactive Claude in a tmux session.
 3. The dashboard uses **`tmux capture-pane`** to show exactly what Claude's terminal looks like — proper formatting, scrollable history. Claude's prompts are parsed and recreated as interactive selectors in lane's own UI.
 4. When Claude exits, the worktree moves to **DONE**. Branch and changes are preserved. Continue or release.
-5. **`lane release`** auto-commits uncommitted work, resets to holding branch, returns to idle.
+5. **`lane release`** auto-commits uncommitted work, fetches, resets to the holding branch at the latest base and removes untracked files. A release that fails marks the slot ERROR rather than handing it to the next task half-reset.
 
 ### Permissions
 
-Lane automatically syncs your `.claude/settings.json`, `settings.local.json`, and `CLAUDE.md` into each worktree — on init, dispatch, and continue. Your permission allow-list carries over so Claude doesn't re-prompt for file reads, bash commands, etc.
+Lane copies your `.claude/settings.json` and `settings.local.json` into each worktree on init, dispatch and continue, skipping any file the branch tracks, so it never leaves a diff to be committed. Your permission allow-list carries over so Claude doesn't re-prompt for file reads, bash commands, etc.
 
 ### Terminal preview
 
@@ -179,8 +229,13 @@ lane init [options]
 --holding       Holding branch prefix (default: lane/idle)
 --remote        Git remote (default: origin)
 --agent-cmd     Agent command (default: "claude")
---setup-script  Script to run in each worktree after creation
+--setup-script  Script path or shell command run in each slot after creation and on `lane open`
+--branch-prefix Prefix for new branches (default: "<gh login>-")
+--max-slots     Hard cap on dev slots (default: 8)
+--bench         Bench slots to create (default: 0)
 ```
+
+Change any of these later with `lane config <key> <value>`.
 
 Bring your own agent:
 ```bash

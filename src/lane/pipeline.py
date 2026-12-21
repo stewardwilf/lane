@@ -99,15 +99,12 @@ def _sync_commands(root: Path, wt_abs: Path) -> None:
 
 def dispatch_ticket(root: Path, ticket_id: str) -> str | None:
     """Claim an idle worktree and start a headless run. Returns an error message or None."""
-    claimed_id: str | None = None
-    with with_state_lock(root) as pool:
-        for wt in pool.worktrees:
-            if wt.status == "idle":
-                wt.status = "claiming"
-                claimed_id = wt.id
-                break
-    if claimed_id is None:
+    from lane import pool as slots
+    try:
+        claimed = slots.claim_slot(root, task=f"ticket {ticket_id}")
+    except slots.PoolFull:
         return "no idle worktrees"
+    claimed_id = claimed.id
 
     pool = read_state(root)
     wt = next((w for w in pool.worktrees if w.id == claimed_id), None)
@@ -115,8 +112,7 @@ def dispatch_ticket(root: Path, ticket_id: str) -> str | None:
         return f"worktree {claimed_id} disappeared"
     wt_abs = root / wt.path
 
-    from lane.cli import _sync_claude_settings
-    _sync_claude_settings(root, [wt])
+    slots.sync_claude_settings(root, wt_abs)
     _sync_commands(root, wt_abs)
 
     store = tk.read_tickets(root)
@@ -176,11 +172,8 @@ def dispatch_ticket(root: Path, ticket_id: str) -> str | None:
 
 
 def _unclaim(root: Path, wt_id: str) -> None:
-    with with_state_lock(root) as pool:
-        for w in pool.worktrees:
-            if w.id == wt_id and w.status == "claiming":
-                w.status = "idle"
-                break
+    from lane import pool as slots
+    slots.unclaim(root, wt_id)
 
 
 # ── marker application ───────────────────────────────────────────
