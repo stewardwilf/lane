@@ -633,18 +633,26 @@ def hook(event: str = typer.Argument(..., help="session-start, session-end, pre-
 def hooks(
     action: str = typer.Argument("install", help="install or uninstall"),
     settings: Path = typer.Option(Path.home() / ".claude" / "settings.json", "--settings", help="Claude settings file."),
+    pool_worktrees: bool = typer.Option(False, "--pool-worktrees", help="Also make Claude Code's own worktrees (--worktree, subagents) come from the lane pool."),
 ):
-    """Install lane's Claude Code hooks: one session per worktree, no git stash, pooled worktrees."""
+    """Install lane's Claude Code hooks: one session per worktree and no git stash.
+
+    Worktrees you or Claude create outside lane keep working as normal; only add
+    --pool-worktrees if you want Claude Code's own worktrees drawn from the pool.
+    """
     from lane import hooks as hk
     if action == "uninstall":
         hk.uninstall(settings)
         console.print(f"[green]Removed lane hooks from {settings}.[/green]")
         return
-    hk.install(settings)
+    hk.install(settings, pool_worktrees=pool_worktrees)
     console.print(f"[green]Installed lane hooks in {settings}.[/green]")
     console.print("  SessionStart/End  take and drop a lease on the worktree")
     console.print("  PreToolUse(Bash)  block git stash, and branch/history changes in a worktree another session owns")
-    console.print("  WorktreeCreate    Claude's --worktree and subagent worktrees come from the lane pool")
+    if pool_worktrees:
+        console.print("  WorktreeCreate    Claude's --worktree and subagent worktrees come from the lane pool")
+    else:
+        console.print("  [dim]Claude Code's own worktrees are untouched (add --pool-worktrees to pool them)[/dim]")
 
 
 # ── config ──────────────────────────────────────────────────────

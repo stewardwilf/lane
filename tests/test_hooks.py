@@ -102,8 +102,8 @@ def test_install_is_idempotent_and_keeps_other_hooks(tmp_path):
     other = {"type": "command", "command": "sh -c 'exec entire hooks claude-code session-end'"}
     settings.write_text(json.dumps({"model": "x", "hooks": {"SessionEnd": [{"matcher": "", "hooks": [other]}]}}))
 
-    hooks.install(settings, lane_bin="/bin/lane")
-    hooks.install(settings, lane_bin="/bin/lane")
+    hooks.install(settings, lane_bin="/bin/lane", pool_worktrees=True)
+    hooks.install(settings, lane_bin="/bin/lane", pool_worktrees=True)
     data = json.loads(settings.read_text())
     assert data["model"] == "x"
     assert len(data["hooks"]["WorktreeCreate"]) == 1
@@ -114,3 +114,12 @@ def test_install_is_idempotent_and_keeps_other_hooks(tmp_path):
     data = json.loads(settings.read_text())
     assert "WorktreeCreate" not in data["hooks"]
     assert data["hooks"]["SessionEnd"][0]["hooks"] == [other]
+
+
+def test_install_leaves_claude_worktrees_alone_by_default(tmp_path):
+    settings = tmp_path / "settings.json"
+    hooks.install(settings, lane_bin="/bin/lane", pool_worktrees=True)
+    hooks.install(settings, lane_bin="/bin/lane")
+    data = json.loads(settings.read_text())
+    assert "WorktreeCreate" not in data["hooks"] and "WorktreeRemove" not in data["hooks"]
+    assert "PreToolUse" in data["hooks"] and "SessionStart" in data["hooks"]

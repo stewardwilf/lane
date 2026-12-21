@@ -3,8 +3,9 @@
 - session-start / session-end: take and drop the worktree lease
 - pre-tool-use (Bash): block `git stash`, and block git commands that change the
   checkout while another live session owns it
-- worktree-create / worktree-remove: Claude Code's own worktrees (`--worktree`,
-  subagent isolation) come from the lane pool instead of piling up in .claude/worktrees
+- worktree-create / worktree-remove (opt-in, `lane hooks install --pool-worktrees`):
+  Claude Code's own worktrees (`--worktree`, subagent isolation) come from the lane
+  pool. Without it they're plain git worktrees, exactly as Claude Code makes them.
 
 Every handler fails open: a hook that crashes must never break the session.
 """
@@ -213,6 +214,8 @@ HOOK_EVENTS = {
     "SessionStart": ("session-start", None, 15),
     "SessionEnd": ("session-end", None, 15),
     "PreToolUse": ("pre-tool-use", "Bash", 15),
+}
+POOL_WORKTREE_EVENTS = {
     "WorktreeCreate": ("worktree-create", None, 900),
     "WorktreeRemove": ("worktree-remove", None, 120),
 }
@@ -226,11 +229,16 @@ def _hook_command(event_arg: str, lane_bin: str) -> str:
     return f"sh -c '[ -x {lane_bin} ] || exit 0; {lane_bin} hook {event_arg} || exit 0'"
 
 
-def install(settings_path: Path, lane_bin: str | None = None) -> None:
+def install(settings_path: Path, lane_bin: str | None = None, pool_worktrees: bool = False) -> None:
+    """Install lane's hooks, replacing any earlier lane hooks.
+
+    Claude Code's own worktrees are left alone unless pool_worktrees is set.
+    """
     lane_bin = lane_bin or shutil.which("lane") or "lane"
     settings = json.loads(settings_path.read_text()) if settings_path.exists() else {}
     hooks = _strip_lane_hooks(settings.setdefault("hooks", {}))
-    for event, (arg, matcher, timeout) in HOOK_EVENTS.items():
+    events = {**HOOK_EVENTS, **(POOL_WORKTREE_EVENTS if pool_worktrees else {})}
+    for event, (arg, matcher, timeout) in events.items():
         entry: dict = {"hooks": [{"type": "command", "command": _hook_command(arg, lane_bin), "timeout": timeout}]}
         if matcher:
             entry["matcher"] = matcher

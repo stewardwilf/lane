@@ -82,7 +82,7 @@ From the dashboard:
 
 Running lots of agents in parallel goes wrong in three ways: worktrees pile up until the disk is full, two sessions end up in the same checkout and switch branches under each other, and the shared `git stash` list lets one agent pop another's changes. Lane handles all three.
 
-**`lane open` is the way in.** Give it a ticket, PR or branch:
+**`lane open` is the easy way in**, though nothing stops you running `git worktree add` yourself. The hooks and `lane gc` cover those worktrees too. Give it a ticket, PR or branch:
 
 ```bash
 lane open BDLS-1234          # reuses the branch already made for the ticket, or creates <prefix>BDLS-1234
@@ -101,7 +101,7 @@ If any worktree (lane's or not) already has that branch, you get its path back i
 |---|---|
 | SessionStart / SessionEnd | Takes and drops a lease on the checkout. A second session in the same checkout is warned on start. |
 | PreToolUse (Bash) | Blocks `git stash` (shared by every worktree; commit WIP instead). Blocks checkout, switch, reset, rebase, commit, push and friends when another live session holds the checkout's lease. |
-| WorktreeCreate / WorktreeRemove | Claude Code's `--worktree` and subagent worktrees come from the lane pool. In repos without a pool, they go under the main checkout and are never nested inside another worktree. |
+| WorktreeCreate / WorktreeRemove | Opt-in with `lane hooks install --pool-worktrees`. Claude Code's `--worktree` and subagent worktrees then come from the lane pool. Without it they're ordinary worktrees, made exactly as Claude Code normally makes them. |
 
 The lease lives in the checkout's own git dir, so it covers every worktree whether lane made it or not. Every hook fails open, so a lane bug never breaks a session.
 
